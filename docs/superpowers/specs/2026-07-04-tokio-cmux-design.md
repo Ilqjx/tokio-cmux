@@ -118,9 +118,11 @@ pub trait Matcher: Send + 'static {
 }
 ```
 
+**advance() 的推进契约（规范性要求）**：`advance()` 必须对传入的缓冲区做**最大化推进**——`NeedMore` 严格表示"以当前字节无法判定"。这是硬性契约而非建议：mux 收到 `NeedMore` 后会阻塞等待 socket 上的新字节，若匹配器在缓冲区已可判定时仍返回 `NeedMore`（例如客户端一次性发完 preface+SETTINGS+HEADERS 后等待响应，而匹配器停在 SETTINGS 处返回 `NeedMore { emit }`），且未设嗅探超时（默认无超时），连接将永久挂起。由此有一个与 Go 的**有意的良性差异**：若同一次 `advance` 调用内已能判定 Matched/Unmatched，则跳过 SETTINGS 回写（Go 的 `matchHTTP2Field` 见到客户端 SETTINGS 帧就无条件回写）；回写只在"确实还需要等客户端发更多数据"时才有意义。
+
 - **每连接实例化**：`route` 要求 `M: Matcher + Clone`，注册的是"原型"，每个新连接克隆出私有实例。匹配器可放心持有跨调用状态（HTTP/2 帧解析进度、"SETTINGS 已发送"标记），`&mut self`、无锁。
 - **闭包便利**：`impl<F: FnMut(&[u8], bool) -> MatchResult + Clone + Send + 'static> Matcher for F`。
-- **组合器**：`MatcherExt::or(self, other)` 表达 Go `Match(m1, m2, ...)` 的 OR 语义（依次尝试，任一 Matched 即命中）。
+- **组合器**：`MatcherExt::or(self, other)` 表达 Go `Match(m1, m2, ...)` 的 OR 语义。语义精确定义：先把 `m1` 驱动到 Matched/Unmatched 终态（期间 `m1` 的 `NeedMore`/`emit` 原样向外传递），`m1` Unmatched 后才开始咨询 `m2`——与 Go 逐个跑完再换下一个的顺序一致，保证优先级语义不变。
 
 ### 每连接匹配循环
 
@@ -146,7 +148,7 @@ pub trait Matcher: Send + 'static {
 
 ### 超时与 EOF
 
-`.sniff_timeout(d)` 是**整个匹配阶段的绝对期限**（对齐 Go 在匹配开始前 `SetReadDeadline` 一次的行为）。期限到达或对端关闭后不再读 socket，此后每个尚未判定的匹配器以 `eof=true` 被调用一次，只能基于已有字节判定——能判则判（如 patricia 前缀已完整命中），不能判即 Unmatched。匹配成功后期限解除，不影响交给协议服务器的连接。
+`.sniff_timeout(d)` 是**整个匹配阶段的绝对期限**（对齐 Go 在匹配开始前 `SetReadDeadline` 一次的行为）。**默认无超时**（`None`，对齐 Go 的 `noTimeout` 默认值）——因此上文 `advance()` 的最大化推进契约是防挂起的唯一保障，实现与文档都必须强调它。期限到达或对端关闭后不再读 socket，此后每个尚未判定的匹配器以 `eof=true` 被调用一次，只能基于已有字节判定——能判则判（如 patricia 前缀已完整命中），不能判即 Unmatched。匹配成功后期限解除，不影响交给协议服务器的连接。
 
 ### 背压
 
@@ -158,11 +160,13 @@ pub trait Matcher: Send + 'static {
 
 1. serve 的 accept 循环停止；
 2. 正在匹配/投递中的连接直接关闭；
-3. 每个 `MuxListener::accept()` 返回 `Err(ServerClosed)`（作为 Stream 则终止）；
+3. 每个 `MuxListener::accept()` 返回 `Err(io::Error)`，`ErrorKind::Other`、内部错误类型为 `ServerClosed`（可 downcast 识别；作为 Stream 则终止）；
 4. channel 中排队未取走的连接被逐一关闭（对齐 Go 的 drain 逻辑）；
 5. `serve()` 返回 `Ok(())`。
 
 重复 close 幂等。`CMux` 被 drop 前未调用 close 时行为等同 close（Drop guard）。
+
+与 Go 的两处有意差异：Go 区分 `ErrListenerClosed`（connc 被关）与 `ErrServerClosed`（donec 被关），本设计合并为单一 `ServerClosed`——两者对调用方的含义相同（listener 不会再产出连接）；Go 的 `Close()` 只关 donec、依赖调用方自行关闭根 listener，本设计的 `close()` 直接停止 accept 循环并释放根 listener，语义更完整。
 
 ### 错误处理
 
@@ -174,7 +178,7 @@ pub enum CmuxError {
 }
 ```
 
-`on_error(FnMut(CmuxError) -> bool)`：返回 `false` 令 `serve()` 退出并返回该错误。默认策略对齐 Go：`NotMatched` 与单连接 `Sniff` 错误继续服务；`Accept` 遇到瞬时错误（`WouldBlock` / `ConnectionAborted` 等）继续，不可恢复错误退出。
+`on_error(FnMut(CmuxError) -> bool)`：返回 `false` 一律令 `serve()` 退出并返回该错误。返回 `true` 时对齐 Go 的两段式判定（Go `handleErr` 中 handler 返回 true 后仍要过 `net.Error.Temporary()` 这一关）：`NotMatched` 与单连接 `Sniff` 错误继续服务；`Accept` 错误只有瞬时类（`WouldBlock` / `ConnectionAborted` / `ConnectionReset` / `Interrupted`）才继续，不可恢复错误即使 handler 返回 true 也退出。默认 handler 恒返回 true。
 
 ## 5. 内置匹配器
 
@@ -185,15 +189,24 @@ pub enum CmuxError {
 | `Http1Fast::new()` | `HTTP1Fast()` | 8 个 HTTP 方法名的 `Prefix` 特例，可加自定义方法 |
 | `Tls::new()` / `Tls::versions([...])` | `TLS()` | 3 字节前缀 `0x16, major, minor`，默认 SSL3.0–TLS1.2；TLS1.3 ClientHello 的 record 版本号是 0x0301/0x0303，天然覆盖 |
 | `Http1` | `HTTP1()` | `httparse` 解析请求行，上限 4096 字节 |
-| `Http1HeaderField` / `Http1HeaderFieldPrefix` | 同名 | `httparse` 解析完整请求头后比对（精确 / 前缀） |
+| `Http1HeaderField` / `Http1HeaderFieldPrefix` | 同名 | `httparse` 解析完整请求头后比对（精确 / 前缀）；**header 名比较不区分大小写**（`httparse` 返回原始名字，而 Go 的 `http.ReadRequest` 会做规范化——必须显式做 ASCII 不区分大小写比较才能对齐） |
 | `Http2` | `HTTP2()` | 24 字节 client preface 前缀比对 |
-| `Http2HeaderField` / `Http2HeaderFieldPrefix` | 同名 | preface → 逐帧解析 → HPACK 解码 HEADERS/CONTINUATION → 找到目标 header 即判定 |
-| `Http2HeaderFieldSendSettings` / `...PrefixSendSettings` | `HTTP2MatchHeaderFieldSendSettings` 等 | 同上，但收到客户端 SETTINGS 帧后经 `NeedMore { emit }` 回写服务端 SETTINGS（Java gRPC 客户端在收到服务端 SETTINGS 前不会发 HEADERS）；"已发送"标记存在匹配器实例中；对客户端的 SETTINGS ACK 帧不重复回写（对齐 Go） |
+| `Http2HeaderField` / `Http2HeaderFieldPrefix` | 同名 | preface → 逐帧解析 → HPACK 解码 HEADERS/CONTINUATION，判定条件见下 |
+| `Http2HeaderFieldSendSettings` / `...PrefixSendSettings` | `HTTP2MatchHeaderFieldSendSettings` 等 | 同上，但收到客户端 SETTINGS 帧且缓冲区尚不足以判定时，经 `NeedMore { emit }` 回写服务端 SETTINGS（Java gRPC 客户端在收到服务端 SETTINGS 前不会发 HEADERS）；"已发送"标记存在匹配器实例中；对客户端的 SETTINGS ACK 帧不重复回写（对齐 Go） |
+
+**HTTP/2 header 匹配器的完整判定条件**（对齐 Go `matchHTTP2Field`）：
+
+- **Matched**：在首个 header 块（HEADERS + 后续 CONTINUATION 帧）中解码出目标 header 名，且值满足比较条件（精确 / 前缀）；
+- **Unmatched**，满足任一即终止：
+  1. 解码出目标 header 名但值不满足比较条件；
+  2. 首个 header 块结束（HEADERS/CONTINUATION 帧带 `END_HEADERS` 标志）仍未出现目标 header 名；
+  3. preface 不符、帧解析错误或 HPACK 解码错误。
+  条件 2 必不可少：缺了它，任何不含目标 header 的 HTTP/2 连接都会让该匹配器永远 `NeedMore`，饿死后续低优先级路由（移植测试 `TestHTTP2MatchHeaderField` 把不匹配的变体注册在匹配变体之前，直接依赖此条件）。
 
 ### 内部 HTTP/2 支持（`src/http2/`，不公开）
 
 - **帧读取器**（约 150 行）：9 字节帧头 + SETTINGS / HEADERS / CONTINUATION 三种帧型即可，其余帧型跳过负载。
-- **HPACK 解码器**（约 500 行）：静态表 61 项 + 动态表 + Huffman 解码表，**只解码不编码**。选择手写而非依赖 `hpack`（2015 年后无维护）或 `fluke-hpack`（小众 fork）：这段逻辑是本 crate 的核心价值，自持最稳妥。用 Go `x/net/http2/hpack` 的测试向量验证正确性。
+- **HPACK 解码器**（约 500 行）：静态表 61 项 + 动态表（初始大小 4 KiB，对齐 Go `hpack.NewDecoder(4<<10, ...)`）+ Huffman 解码表，**只解码不编码**。选择手写而非依赖 `hpack`（2015 年后无维护）或 `fluke-hpack`（小众 fork）：这段逻辑是本 crate 的核心价值，自持最稳妥。用 Go `x/net/http2/hpack` 的测试向量验证正确性。
 
 ## 6. MuxConn
 
@@ -210,7 +223,7 @@ pub struct MuxConn<IO> { replay: Bytes, io: IO }
 
 运行时依赖（刻意最小）：
 
-- `tokio`（features: net, io-util, sync, rt）
+- `tokio`（features: net, io-util, sync, rt, time——`sniff_timeout` 需要 time）
 - `bytes`
 - `httparse`
 - `tokio-util`（CancellationToken）
@@ -228,7 +241,7 @@ dev-dependencies：`tonic` + `prost`、`axum`、`tokio-rustls` + `rcgen`（TLS �
    - HTTP/2 帧解析、HPACK 解码（Go `x/net/hpack` 测试向量）；
    - 每个匹配器直接喂 `&[u8]` 断言三态结果，覆盖"字节一个一个到达"的增量路径与 eof 截断路径。
 2. **移植 Go 集成测试**（`cmux_test.go` 全部用例，tokio 本地 TCP 重写）：
-   Read / Any / TLS / HTTP2 / HTTP2HeaderField（含不匹配、Prefix 变体）/ SendSettings / HTTP1Fast 优先级顺序 / 超时 / ErrorHandler / Close（含排队连接 drain）/ 并发多连接 / 递归 mux。
+   Read / Any / TLS / HTTP2 / HTTP2HeaderField（含不匹配、Prefix 变体）/ SendSettings / HTTP1Fast 优先级顺序 / 超时 / ErrorHandler / Close（含排队连接 drain）/ ListenerClose / 并发多连接 / 递归 mux。特别注意 `TestMultipleMatchers`：它是唯一覆盖 Go `Match(m1, m2, m3)` OR 分组语义的用例，在本设计中对应 `or()` 组合器而非直接移植，移植计划里必须显式保留。
 3. **真实生态集成测试**：tonic Greeter + axum 各自经 `MuxListener` 同端口服务，用 tonic 客户端与 HTTP 客户端各请求一次验证分流正确。
 
 CI：GitHub Actions —— `cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`（含 feature 矩阵：默认 / `tonic`）。
