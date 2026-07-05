@@ -44,7 +44,7 @@ impl std::error::Error for CmuxError {
 
 /// Marker error carried inside the `io::Error` returned by
 /// [`MuxListener::accept`](crate::MuxListener::accept) after the mux is
-/// closed. Identify it with `err.get_ref().unwrap().is::<ServerClosed>()`.
+/// closed. Identify it with `err.get_ref().is_some_and(|e| e.is::<ServerClosed>())`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerClosed;
 
