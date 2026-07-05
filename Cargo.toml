@@ -1,0 +1,42 @@
+[package]
+name = "tokio-cmux"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Connection multiplexer for Tokio: sniff the first bytes of each connection and route gRPC, HTTP/1, HTTP/2, TLS servers on one port. A port of soheilhy/cmux."
+repository = "https://github.com/taosdata/tokio-cmux"
+keywords = ["tokio", "multiplexer", "grpc", "http2", "listener"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = []
+tonic = ["dep:tonic"]
+
+[dependencies]
+tokio = { version = "1", features = ["net", "io-util", "sync", "rt", "time", "macros"] }
+bytes = "1"
+httparse = "1"
+tokio-util = "0.7"
+futures-core = "0.3"
+tonic = { version = "0.14", optional = true, default-features = false, features = ["server"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tonic = "0.14"
+tonic-health = "0.14"
+axum = "0.8"
+tokio-rustls = "0.26"
+rcgen = "0.14"
+criterion = "0.8"
+
+[[example]]
+name = "grpc_http"
+required-features = ["tonic"]
+
+[[bench]]
+name = "matchers"
+harness = false

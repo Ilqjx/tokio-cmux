@@ -1,0 +1,7 @@
+//! tokio-cmux: connection multiplexing for Tokio.
+//!
+//! Sniffs the first bytes of each accepted connection (without consuming
+//! them) and routes it to one of several virtual listeners, so gRPC,
+//! HTTP/1, HTTP/2 and TLS servers can share a single port.
+//!
+//! Port of the Go library [soheilhy/cmux](https://github.com/soheilhy/cmux).
