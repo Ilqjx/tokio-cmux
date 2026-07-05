@@ -149,7 +149,7 @@ pub trait Matcher: Send + 'static {
 
 ### 超时与 EOF
 
-`.sniff_timeout(d)` 是**整个匹配阶段的绝对期限**（对齐 Go 在匹配开始前 `SetReadDeadline` 一次的行为）。**默认无超时**（`None`，对齐 Go 的 `noTimeout` 默认值）——因此上文 `advance()` 的最大化推进契约是防"数据已可判定却继续等"这类挂起的唯一保障，实现与文档都必须强调它。注意最大化推进契约管不住另一类悬挂：客户端建连后一字节不发，匹配 task 与 fd 将被无限期占用——这与 Go 的行为完全相同（继承的风险，非本设计新增），保留 `None` 默认是为对齐；rustdoc 须建议生产环境显式设置 `sniff_timeout`。期限到达或对端关闭后不再读 socket，此后每个尚未判定的匹配器以 `eof=true` 被调用一次，只能基于已有字节判定——能判则判（如 patricia 前缀已完整命中），不能判即 Unmatched。匹配成功后期限解除，不影响交给协议服务器的连接。
+`.sniff_timeout(d)` 是**整个匹配阶段的绝对期限**（对齐 Go 在匹配开始前 `SetReadDeadline` 一次的行为）。**默认无超时**（`None`，对齐 Go 的 `noTimeout` 默认值）——因此上文 `advance()` 的最大化推进契约是防"数据已可判定却继续等"这类挂起的唯一保障，实现与文档都必须强调它。注意最大化推进契约管不住另一类悬挂：客户端建连后一字节不发，匹配 task 与 fd 将被无限期占用；同理，HTTP/2 header 匹配器无字节上限，客户端持续发送不带 `END_HEADERS` 的 CONTINUATION 帧可让嗅探缓冲无界增长——两者都与 Go 行为完全相同（继承的风险，非本设计新增），保留 `None` 默认是为对齐；rustdoc 须以这两个风险为由建议生产环境显式设置 `sniff_timeout`。期限到达或对端关闭后不再读 socket，此后每个尚未判定的匹配器以 `eof=true` 被调用一次，只能基于已有字节判定——能判则判（如 patricia 前缀已完整命中），不能判即 Unmatched。匹配成功后期限解除，不影响交给协议服务器的连接。
 
 ### 背压
 
@@ -249,7 +249,7 @@ dev-dependencies：`tonic` + `prost`、`axum`、`tokio-rustls` + `rcgen`（TLS �
    - HTTP/2 帧解析、HPACK 解码（Go `x/net/hpack` 测试向量）；
    - 每个匹配器直接喂 `&[u8]` 断言三态结果，覆盖"字节一个一个到达"的增量路径与 eof 截断路径。
 2. **移植 Go 集成测试**（`cmux_test.go` 全部用例，tokio 本地 TCP 重写）：
-   Read / Any / TLS / HTTP2 / HTTP2HeaderField（含不匹配、Prefix 变体）/ SendSettings / HTTP1Fast 优先级顺序 / 超时 / ErrorHandler / Close（含排队连接 drain）/ ListenerClose / HTTPGoRPC / 并发多连接 / 递归 mux。两个用例需特别点名，因为它们映射到 `or()` 组合器而非直接移植：`TestMultipleMatchers` 是唯一覆盖 Go `Match(m1, m2, m3)` OR 分组语义的用例；`TestHTTPGoRPC`（`Match(HTTP2(), HTTP1Fast())` + `Any` 兜底裸 RPC）是唯一让真实流量必须经 OR 组**第二个**匹配器命中的用例——恰是 `or()` 的 NeedMore 传递最易出错的路径，漏掉它意味着错误的 `or()` 实现能通过整个套件。
+   Read / Any / TLS / HTTP2 / HTTP2HeaderField（含不匹配、Prefix 变体）/ SendSettings / HTTP1Fast 优先级顺序 / 超时 / ErrorHandler / Close（含排队连接 drain）/ ListenerClose / HTTPGoRPC / 并发多连接 / 递归 mux。两个用例需特别点名，因为它们映射到 `or()` 组合器而非直接移植：`TestMultipleMatchers` 是唯一覆盖 Go `Match(m1, m2, m3)` OR 分组语义的用例；`TestHTTPGoRPC`（`Match(HTTP2(), HTTP1Fast())` + `Any` 兜底裸 RPC）是唯一让 OR 组第一个匹配器先经 NeedMore 消费嗅探字节、失败后才轮到**第二个**匹配器命中的用例——恰是 `or()` 的 NeedMore 传递最易出错的路径，漏掉它意味着错误的 `or()` 实现能通过整个套件。
    **新增（Go 套件没有的）用例**：HTTP/2 连接的首个 header 块不含目标 header 名时，匹配器须在 `END_HEADERS` 处及时 Unmatched 并落到下一路由（§5 判定条件 1 目前无任何覆盖）。
 3. **真实生态集成测试**：tonic Greeter + axum 各自经 `MuxListener` 同端口服务，用 tonic 客户端与 HTTP 客户端各请求一次验证分流正确。
 
