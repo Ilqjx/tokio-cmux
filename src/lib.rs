@@ -5,3 +5,7 @@
 //! HTTP/1, HTTP/2 and TLS servers can share a single port.
 //!
 //! Port of the Go library [soheilhy/cmux](https://github.com/soheilhy/cmux).
+
+mod error;
+
+pub use error::{CmuxError, ServerClosed};
