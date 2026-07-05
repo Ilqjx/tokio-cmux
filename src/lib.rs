@@ -7,5 +7,7 @@
 //! Port of the Go library [soheilhy/cmux](https://github.com/soheilhy/cmux).
 
 mod error;
+mod matcher;
 
 pub use error::{CmuxError, ServerClosed};
+pub use matcher::{MatchResult, Matcher, MatcherExt, Or};
