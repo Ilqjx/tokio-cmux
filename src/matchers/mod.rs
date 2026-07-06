@@ -1,3 +1,9 @@
+//! Built-in [`Matcher`](crate::Matcher) implementations: [`Any`],
+//! [`Prefix`], the HTTP/1 family ([`Http1Fast`], [`Http1`],
+//! [`Http1HeaderField`], [`Http1HeaderFieldPrefix`]), [`Tls`], and the
+//! HTTP/2 family ([`Http2`], [`Http2HeaderField`],
+//! [`Http2HeaderFieldPrefix`] and their `SendSettings` variants).
+
 mod any;
 mod http1;
 mod http2;
