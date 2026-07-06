@@ -56,6 +56,10 @@ impl<IO: AsyncRead + Unpin> AsyncRead for MuxConn<IO> {
             let n = self.replay.len().min(buf.remaining());
             buf.put_slice(&self.replay[..n]);
             self.replay.advance(n);
+            // Intentional partial fill: return the replay bytes and let the
+            // caller poll again. Do NOT chain into `self.io.poll_read` to top
+            // up `buf` in the same call -- mixing the two sources is exactly
+            // what surfaces a spurious EOF at the replay boundary.
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.io).poll_read(cx, buf)
