@@ -227,13 +227,15 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let ack = frame(0x4, 0x1, 0, &[]);
-        assert!(matches!(
-            r.next_frame(&ack),
+        match r.next_frame(&ack) {
             FrameOutcome::Frame {
                 event: FrameEvent::Settings { ack: true },
-                ..
+                consumed,
+            } => {
+                assert_eq!(consumed, ack.len());
             }
-        ));
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -286,6 +288,20 @@ mod tests {
     fn padding_longer_than_payload_invalid() {
         let mut r = FrameReader::default();
         let f = frame(0x1, 0x4 | 0x8, 1, &[200, b'x']); // pad_len=200 > remaining
+        assert!(matches!(r.next_frame(&f), FrameOutcome::Invalid));
+    }
+
+    #[test]
+    fn headers_padded_flag_empty_payload_invalid() {
+        let mut r = FrameReader::default();
+        let f = frame(0x1, 0x8, 1, &[]); // PADDED, but no pad-length byte present
+        assert!(matches!(r.next_frame(&f), FrameOutcome::Invalid));
+    }
+
+    #[test]
+    fn headers_priority_flag_too_short_invalid() {
+        let mut r = FrameReader::default();
+        let f = frame(0x1, 0x20, 1, &[0, 0, 0]); // PRIORITY, only 3 of 5 bytes
         assert!(matches!(r.next_frame(&f), FrameOutcome::Invalid));
     }
 
@@ -361,6 +377,21 @@ mod tests {
         let mut r = FrameReader::default();
         let mut hdr = frame(0x0, 0, 1, &[]);
         hdr[0] = 0x01; // declares length 65536+ > 16384
+        assert!(matches!(r.next_frame(&hdr), FrameOutcome::Invalid));
+    }
+
+    #[test]
+    fn max_frame_size_boundary() {
+        // Declared length 16384 (== cap): not Invalid, waits for payload.
+        let mut r = FrameReader::default();
+        let mut hdr = frame(0x0, 0, 1, &[]);
+        hdr[1] = 0x40; // length = 0x004000 = 16384
+        assert!(matches!(r.next_frame(&hdr), FrameOutcome::NeedMore));
+        // 16385 (> cap): Invalid immediately.
+        let mut r = FrameReader::default();
+        let mut hdr = frame(0x0, 0, 1, &[]);
+        hdr[1] = 0x40;
+        hdr[2] = 0x01;
         assert!(matches!(r.next_frame(&hdr), FrameOutcome::Invalid));
     }
 
