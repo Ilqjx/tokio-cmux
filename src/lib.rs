@@ -7,6 +7,7 @@
 //! Port of the Go library [soheilhy/cmux](https://github.com/soheilhy/cmux).
 
 mod error;
+mod http2;
 mod matcher;
 pub mod matchers;
 
