@@ -32,7 +32,8 @@ pub fn h2_frame(typ: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
     f
 }
 
-/// HPACK literal (never-indexed, new name, no Huffman): enough for tests.
+/// HPACK literal without indexing (RFC 7541 section 6.2.2, leading byte
+/// 0x00), new name, no Huffman: enough for tests.
 pub fn hpack_literal(name: &str, value: &str) -> Vec<u8> {
     assert!(name.len() < 127 && value.len() < 127);
     let mut b = vec![0x00, name.len() as u8];
