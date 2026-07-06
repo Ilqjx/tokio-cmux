@@ -54,29 +54,51 @@ pub(crate) fn read_int(buf: &[u8], prefix_bits: u8) -> Result<Option<(u64, usize
     Ok(None)
 }
 
-/// RFC 7541 §5.2 string literal: a length-prefixed (7-bit prefix, H-bit
-/// flags Huffman) byte string. `Ok(None)` means not enough bytes yet.
-fn read_string(buf: &[u8]) -> Result<Option<(Vec<u8>, usize)>, HpackError> {
-    let Some((len, consumed)) = read_int(buf, 7)? else {
+/// Locate — without decoding — an RFC 7541 §5.2 string literal starting at
+/// `pos` within `buf`: a length-prefixed (7-bit prefix, H-bit flags
+/// Huffman) byte string. Returns the Huffman flag and the absolute range
+/// of the raw string bytes; the literal as a whole spans `pos..range.end`,
+/// so `range.end` is the caller's next parse position. `Ok(None)` means
+/// not enough bytes yet.
+///
+/// Location is split from decoding (`decode_string`) to mirror Go's
+/// readString/decodeString pair, whose doc comment states the point: "to
+/// permit deferring decode costs until after the caller verifies all data
+/// is present". Decoding eagerly would let a peer that drip-feeds the
+/// value of a representation (e.g. via CONTINUATION fragments) force a
+/// full Huffman re-decode of the already-complete name on every arriving
+/// fragment.
+fn locate_string(
+    buf: &[u8],
+    pos: usize,
+) -> Result<Option<(bool, std::ops::Range<usize>)>, HpackError> {
+    let rest = &buf[pos..];
+    let Some((len, consumed)) = read_int(rest, 7)? else {
         return Ok(None);
     };
     let len = usize::try_from(len).map_err(|_| HpackError)?;
-    let huff = buf[0] & 0x80 != 0;
+    let huff = rest[0] & 0x80 != 0;
     // checked_add: a declared length near usize::MAX (only reachable on
     // 32-bit targets, where u64 -> usize above doesn't already reject it)
     // could wrap the end offset. Such a string can never be satisfied by
     // any buffer, so a hard error (-> Unmatched) is the right terminal
     // state rather than asking for more bytes forever.
     let end = consumed.checked_add(len).ok_or(HpackError)?;
-    let Some(raw) = buf.get(consumed..end) else {
+    if rest.len() < end {
         return Ok(None);
-    };
-    let s = if huff {
-        huffman::decode(raw)?
+    }
+    // In bounds (end <= rest.len() <= buf.len() - pos), so the absolute
+    // offsets below cannot overflow.
+    Ok(Some((huff, pos + consumed..pos + end)))
+}
+
+/// Decode the raw bytes of a string previously found by `locate_string`.
+fn decode_string(huff: bool, raw: &[u8]) -> Result<Vec<u8>, HpackError> {
+    if huff {
+        Ok(huffman::decode(raw)?)
     } else {
-        raw.to_vec()
-    };
-    Ok(Some((s, end)))
+        Ok(raw.to_vec())
+    }
 }
 
 /// The dynamic table (RFC 7541 §2.3.2 / §4). `entries` holds (name, value)
@@ -230,12 +252,13 @@ impl HpackDecoder {
     ) -> Result<Option<usize>, HpackError> {
         let b0 = buf[0];
         if b0 & 0x80 != 0 {
-            // §6.1 Indexed Header Field: 1xxxxxxx.
+            // §6.1 Indexed Header Field: 1xxxxxxx. Fully allocation-free:
+            // `lookup` returns borrows and `emit` takes slices.
             let Some((index, consumed)) = read_int(buf, 7)? else {
                 return Ok(None);
             };
             let (name, value) = self.lookup(index)?;
-            emit(&name, &value);
+            emit(name, value);
             return Ok(Some(consumed));
         }
         if b0 & 0xc0 == 0x40 {
@@ -268,6 +291,11 @@ impl HpackDecoder {
         self.parse_literal(buf, 4, false, emit)
     }
 
+    /// Both branches locate every string of the representation first and
+    /// decode only once all of it is known to be present (Go parity:
+    /// parseFieldLiteral resolves the name index / readString-locates both
+    /// strings, and decodeString runs afterwards). Any `Ok(None)` return
+    /// therefore costs zero decode work.
     fn parse_literal(
         &mut self,
         buf: &[u8],
@@ -278,41 +306,60 @@ impl HpackDecoder {
         let Some((name_index, mut pos)) = read_int(buf, prefix_bits)? else {
             return Ok(None);
         };
-        let name: Vec<u8>;
-        if name_index == 0 {
-            let Some((n, used)) = read_string(&buf[pos..])? else {
+        if name_index != 0 {
+            // Indexed name: resolved (and a bad index rejected) before the
+            // value is examined, matching Go's parseFieldLiteral order.
+            let (name, _) = self.lookup(name_index)?;
+            let Some((value_huff, value_raw)) = locate_string(buf, pos)? else {
                 return Ok(None);
             };
-            name = n;
-            pos += used;
+            pos = value_raw.end;
+            let value = decode_string(value_huff, &buf[value_raw])?;
+            emit(name, &value);
+            if add_to_table {
+                // The one unavoidable copy on this path: the dynamic table
+                // needs owned bytes, while `name` borrows the static table
+                // or `self.table` itself (which `insert` mutates).
+                let name = name.to_vec();
+                self.table.insert(name, value);
+            }
+            Ok(Some(pos))
         } else {
-            name = self.lookup(name_index)?.0;
+            let Some((name_huff, name_raw)) = locate_string(buf, pos)? else {
+                return Ok(None);
+            };
+            pos = name_raw.end;
+            let Some((value_huff, value_raw)) = locate_string(buf, pos)? else {
+                return Ok(None);
+            };
+            pos = value_raw.end;
+            // Whole representation present: only now pay decode costs.
+            let name = decode_string(name_huff, &buf[name_raw])?;
+            let value = decode_string(value_huff, &buf[value_raw])?;
+            emit(&name, &value);
+            if add_to_table {
+                self.table.insert(name, value);
+            }
+            Ok(Some(pos))
         }
-        let Some((value, used)) = read_string(&buf[pos..])? else {
-            return Ok(None);
-        };
-        pos += used;
-        emit(&name, &value);
-        if add_to_table {
-            self.table.insert(name, value);
-        }
-        Ok(Some(pos))
     }
 
     /// Resolve an HPACK index: 1..=61 is the static table, 62.. is the
-    /// dynamic table (62 = most recently inserted entry).
-    fn lookup(&self, index: u64) -> Result<(Vec<u8>, Vec<u8>), HpackError> {
+    /// dynamic table (62 = most recently inserted entry). Returns borrows
+    /// (static table entries are 'static; dynamic entries borrow
+    /// `self.table`) so the emit-only paths never allocate.
+    fn lookup(&self, index: u64) -> Result<(&[u8], &[u8]), HpackError> {
         if index == 0 {
             return Err(HpackError);
         }
         let index = usize::try_from(index).map_err(|_| HpackError)?;
         if index <= STATIC_TABLE.len() {
             let (n, v) = STATIC_TABLE[index - 1];
-            return Ok((n.as_bytes().to_vec(), v.as_bytes().to_vec()));
+            return Ok((n.as_bytes(), v.as_bytes()));
         }
         self.table
             .get(index - STATIC_TABLE.len() - 1)
-            .cloned()
+            .map(|(n, v)| (n.as_slice(), v.as_slice()))
             .ok_or(HpackError)
     }
 }
@@ -840,6 +887,34 @@ mod decoder_tests {
         assert!(d.decode_fragment(&[0x80], &mut |_, _| {}).is_err());
         // A size update afterwards is not at block start -> rejected.
         assert!(d.decode_fragment(&[0x20], &mut |_, _| {}).is_err());
+    }
+
+    /// RFC 7541 §4.4: adding an entry larger than the whole table empties
+    /// the table; the oversized entry itself is not inserted (though it is
+    /// still emitted to the caller).
+    #[test]
+    fn oversized_entry_empties_table() {
+        let mut d = HpackDecoder::new(64);
+        // A small entry first: "aaa" = "bbb" is 32 + 3 + 3 = 38 <= 64.
+        d.decode_fragment(&hex("4003 6161 6103 6262 62"), &mut |_, _| {})
+            .unwrap();
+        d.finish().unwrap();
+        assert_eq!(dyn_table_state(&d), (pairs(&[("aaa", "bbb")]), 38));
+        // A 16-byte name + 17-byte value entry is 32 + 16 + 17 = 65 > 64:
+        // inserting it evicts the older entry (38 + 65 = 103 > 64) and then
+        // the entry itself (65 > 64), leaving an empty table.
+        let mut out = Vec::new();
+        d.decode_fragment(
+            &hex(
+                "4010 6161 6161 6161 6161 6161 6161 6161 6161 1162 6262 6262 6262 6262 6262 6262 \
+                 6262 6262",
+            ),
+            &mut |n, v| out.push((n.to_vec(), v.to_vec())),
+        )
+        .unwrap();
+        d.finish().unwrap();
+        assert_eq!(out, pairs(&[("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbb")]));
+        assert_eq!(dyn_table_state(&d), (Vec::new(), 0));
     }
 
     /// Index 0 is always invalid; an index past the end of static+dynamic
