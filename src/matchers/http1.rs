@@ -56,8 +56,10 @@ const MAX_HTTP1_HEADER_READ: usize = 1 << 20;
 const MAX_HEADERS: usize = 128;
 
 /// Strict HTTP/1 matcher: parses the request line (via `httparse`) within
-/// the first 4096 bytes. Reaching the cap or EOF without a complete
-/// request line means `Unmatched`.
+/// the first 4096 bytes. Reaching the cap without a line end means
+/// `Unmatched`; at EOF the buffered bytes are retried as a full line even
+/// without a CRLF (Go parity: `bufio.ReadLine` returns a truncated final
+/// line with no error at real EOF).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Http1;
 
@@ -91,11 +93,31 @@ impl Matcher for Http1 {
                 if req.parse(window).is_err() {
                     return MatchResult::Unmatched;
                 }
-                if data.len() >= MAX_HTTP1_LINE || eof {
-                    MatchResult::Unmatched
-                } else {
-                    MatchResult::NeedMore { emit: None }
+                // Cap first (before the eof retry): in Go, 4096 bytes without
+                // a line end is bufio's ErrBufferFull -> isPrefix=true ->
+                // false, regardless of EOF.
+                if data.len() >= MAX_HTTP1_LINE {
+                    return MatchResult::Unmatched;
                 }
+                if eof {
+                    // Go bufio.ReadLine at real EOF returns the truncated line
+                    // with err == nil / isPrefix == false, so a complete
+                    // request line missing its CRLF still matches; synthesizing
+                    // the terminator reproduces that. (An empty window
+                    // synthesizes to "\r\n\r\n", which httparse's
+                    // skip_empty_lines leaves Partial -> Unmatched, matching
+                    // Go's io.EOF -> false on an empty buffer, so no special
+                    // case is needed.)
+                    let mut line = window.to_vec();
+                    line.extend_from_slice(b"\r\n\r\n");
+                    let mut headers = [httparse::EMPTY_HEADER; 1];
+                    let mut req = httparse::Request::new(&mut headers);
+                    return match req.parse(&line) {
+                        Ok(httparse::Status::Complete(_)) => MatchResult::Matched,
+                        _ => MatchResult::Unmatched,
+                    };
+                }
+                MatchResult::NeedMore { emit: None }
             }
             Some(nl) => {
                 // Parse only the request line: the line plus a synthesized
@@ -336,6 +358,29 @@ mod tests {
     fn http1_eof_before_line_end() {
         let mut m = Http1::new();
         assert_eq!(m.advance(b"GET / HTTP/1.", true), MatchResult::Unmatched);
+    }
+
+    /// Go alignment: bufio.ReadLine at real EOF yields the truncated line with
+    /// err == nil, so a complete request line lacking its CRLF still matches.
+    #[test]
+    fn http1_eof_complete_line_without_crlf_matches() {
+        let mut m = Http1::new();
+        assert_eq!(m.advance(b"GET / HTTP/1.1", true), MatchResult::Matched);
+    }
+
+    /// A trailing bare CR (no LF) at EOF corrupts the version token in Go
+    /// (ParseHTTPVersion("HTTP/1.1\r") fails) and is an httparse error here.
+    #[test]
+    fn http1_eof_trailing_bare_cr_unmatches() {
+        let mut m = Http1::new();
+        assert_eq!(m.advance(b"GET / HTTP/1.1\r", true), MatchResult::Unmatched);
+    }
+
+    /// Empty buffer at EOF: Go's ReadLine returns io.EOF -> false.
+    #[test]
+    fn http1_eof_empty_unmatches() {
+        let mut m = Http1::new();
+        assert_eq!(m.advance(b"", true), MatchResult::Unmatched);
     }
 
     // ---- Http1HeaderField / Prefix ----
