@@ -18,14 +18,9 @@ pub struct MuxConn<IO> {
 }
 
 impl<IO> MuxConn<IO> {
-    // No callers yet outside `#[cfg(test)]`: the real construction site is
-    // the per-connection match loop wired up in Task 16 (CMux::serve),
-    // which builds a `MuxConn` from the sniff buffer and the winning
-    // matcher's IO. Without `allow(dead_code)` here,
-    // `cargo clippy --all-targets -- -D warnings` fails on this module in
-    // isolation (same situation as error.rs's helpers). Remove this
-    // attribute once that task lands.
-    #[allow(dead_code)]
+    // The real construction site is the per-connection match loop in
+    // CMux::serve, which builds a `MuxConn` from the sniff buffer and the
+    // winning matcher's IO.
     pub(crate) fn new(replay: Bytes, io: IO) -> Self {
         MuxConn { replay, io }
     }

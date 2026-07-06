@@ -12,6 +12,7 @@ mod http2;
 mod listener;
 mod matcher;
 pub mod matchers;
+mod mux;
 
 pub use conn::MuxConn;
 pub use error::{CmuxError, ServerClosed};
@@ -22,3 +23,4 @@ pub use matchers::{
     Http2HeaderFieldPrefix, Http2HeaderFieldPrefixSendSettings, Http2HeaderFieldSendSettings,
     Prefix, Tls, TlsVersion,
 };
+pub use mux::{CMux, CmuxHandle};

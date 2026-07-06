@@ -68,13 +68,6 @@ pub(crate) fn server_closed_err() -> io::Error {
 /// recognized via raw_os_error, otherwise serve would exit on fd
 /// exhaustion while Go keeps serving (design doc §4 explicitly
 /// requires this).
-//
-// `is_transient_accept`/`is_fd_exhaustion` have no callers yet: they're
-// wired into the accept loop in Task 16 (CMux::serve). Without
-// `allow(dead_code)` here, `cargo clippy --all-targets -- -D warnings`
-// fails on this module in isolation. Remove these attributes once that
-// task lands.
-#[allow(dead_code)]
 pub(crate) fn is_transient_accept(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -87,20 +80,17 @@ pub(crate) fn is_transient_accept(e: &io::Error) -> bool {
 }
 
 #[cfg(unix)]
-#[allow(dead_code)]
 fn is_fd_exhaustion(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(code) if code == libc::EMFILE || code == libc::ENFILE)
 }
 
 #[cfg(windows)]
-#[allow(dead_code)]
 fn is_fd_exhaustion(e: &io::Error) -> bool {
     // WSAEMFILE
     e.raw_os_error() == Some(10024)
 }
 
 #[cfg(not(any(unix, windows)))]
-#[allow(dead_code)]
 fn is_fd_exhaustion(_e: &io::Error) -> bool {
     false
 }

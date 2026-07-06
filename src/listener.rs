@@ -31,12 +31,7 @@ pub struct MuxListener<IO> {
 }
 
 impl<IO> MuxListener<IO> {
-    // No callers yet outside `#[cfg(test)]`: the real construction site is
-    // `CMux::route`, wired up in Task 16. Without `allow(dead_code)` here,
-    // `cargo clippy --all-targets -- -D warnings` fails on this module in
-    // isolation (same situation as conn.rs's `MuxConn::new` and error.rs's
-    // helpers). Remove this attribute once that task lands.
-    #[allow(dead_code)]
+    // The real construction site is `CMux::route`.
     pub(crate) fn new(rx: mpsc::Receiver<MuxConn<IO>>, cancel: CancellationToken) -> Self {
         let cancelled = Box::pin(cancel.clone().cancelled_owned());
         MuxListener {
