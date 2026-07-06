@@ -12,9 +12,11 @@ use tokio_cmux::{
 // Note: `Http1Fast` and `std::io` are only needed by Task 21. Adding them
 // here would trip the `clippy -D warnings` gate via `unused_imports`.
 
-/// TestRead: a bogus matcher forces the sniff buffer to be exactly payload
-/// length; MuxConn must replay the buffered bytes and then pass through the
-/// underlying stream without reporting a bogus EOF at the buffer boundary.
+/// TestRead: a bogus matcher forces the sniff buffer to be at least payload
+/// length before yielding; the exact split between replay and passthrough
+/// is transparent to the reader either way. MuxConn must replay the
+/// buffered bytes and then pass through the underlying stream without
+/// reporting a bogus EOF at the replay-to-passthrough boundary.
 #[tokio::test]
 async fn test_read() {
     const PAYLOAD: &[u8] = b"hello world\r\n";
