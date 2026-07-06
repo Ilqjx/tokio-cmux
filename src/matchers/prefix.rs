@@ -79,7 +79,7 @@ impl PtNode {
         }
         if strs.len() == 1 {
             return PtNode {
-                prefix: strs.into_iter().next().unwrap(),
+                prefix: strs.into_iter().next().expect("len == 1 checked above"),
                 next: HashMap::new(),
                 terminal: true,
             };
@@ -149,7 +149,10 @@ fn split_prefix(bss: Vec<Vec<u8>>) -> (Vec<u8>, Vec<Vec<u8>>) {
         return (Vec::new(), bss);
     }
     if bss.len() == 1 {
-        return (bss.into_iter().next().unwrap(), vec![Vec::new()]);
+        return (
+            bss.into_iter().next().expect("len == 1 checked above"),
+            vec![Vec::new()],
+        );
     }
 
     let mut prefix = Vec::new();
