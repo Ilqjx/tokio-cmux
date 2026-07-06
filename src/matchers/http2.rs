@@ -126,6 +126,13 @@ impl H2Field {
             self.consumed = H2_PREFACE.len();
         }
 
+        // The sniff buffer is append-only across calls (Matcher contract), so
+        // the persistent cursor can never point past the accumulated data.
+        debug_assert!(
+            data.len() >= self.consumed,
+            "sniff buffer must be append-only"
+        );
+
         loop {
             match self.reader.next_frame(&data[self.consumed..]) {
                 FrameOutcome::NeedMore => return self.need_more(eof),
@@ -485,5 +492,30 @@ mod tests {
         let mut m = Http2HeaderFieldPrefixSendSettings::new("content-type", "application/grpc");
         let w = wire(&[("content-type", "application/grpc+proto")], END_HEADERS);
         assert_eq!(m.advance(&w, false), MatchResult::Matched);
+    }
+
+    /// A new frame appended in a later advance() call resumes parsing past the
+    /// already-consumed frame -- the persistent cursor must not reprocess it.
+    #[test]
+    fn frame_boundary_persists_across_separate_advance_calls() {
+        let mut m = Http2HeaderField::new("content-type", "application/grpc");
+        let mut w = PREFACE.to_vec();
+        w.extend_from_slice(&frame(0x4, 0, 0, &[])); // empty SETTINGS, call 1
+        assert_eq!(m.advance(&w, false), MatchResult::NeedMore { emit: None });
+        w.extend_from_slice(&headers_frame(
+            &[("content-type", "application/grpc")],
+            END_HEADERS,
+        )); // new frame appended, call 2
+        assert_eq!(m.advance(&w, false), MatchResult::Matched);
+    }
+
+    /// A pending server-SETTINGS write-back is suppressed at eof (design doc
+    /// section 4: writing after eof is pointless and pollutes the connection).
+    #[test]
+    fn send_settings_no_emit_at_eof() {
+        let mut m = Http2HeaderFieldSendSettings::new("content-type", "application/grpc");
+        let mut w = PREFACE.to_vec();
+        w.extend_from_slice(&frame(0x4, 0, 0, &[]));
+        assert_eq!(m.advance(&w, true), MatchResult::Unmatched);
     }
 }
