@@ -7,9 +7,13 @@ transcription errors. The 61-entry static table is RFC 7541 Appendix A,
 inlined here. Run once from the repo root:
 
     python3 scripts/gen_hpack_tables.py
+
+The script runs rustfmt on the output so the artifact matches
+`cargo fmt --check`.
 """
 import pathlib
 import re
+import subprocess
 
 GO_TABLES = pathlib.Path.home() / "go/pkg/mod/golang.org/x/net@v0.38.0/http2/hpack/tables.go"
 OUT = pathlib.Path("src/http2/hpack/tables.rs")
@@ -68,6 +72,8 @@ def main() -> None:
     lines += [f'    ("{n}", "{v}"),' for n, v in STATIC_TABLE]
     lines += ["];", ""]
     OUT.write_text("\n".join(lines))
+    # Keep the artifact byte-identical to what `cargo fmt --check` expects.
+    subprocess.run(["rustfmt", str(OUT)], check=True)
     print(f"wrote {OUT}")
 
 
