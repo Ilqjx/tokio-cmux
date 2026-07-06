@@ -1,16 +1,15 @@
 mod support;
 
+use std::io;
 use std::time::Duration;
 
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_cmux::{
-    Any, CMux, Http2, Http2HeaderField, Http2HeaderFieldPrefix, Http2HeaderFieldSendSettings,
-    MatchResult, Matcher, MatcherExt,
+    Any, CMux, Http1Fast, Http2, Http2HeaderField, Http2HeaderFieldPrefix,
+    Http2HeaderFieldSendSettings, MatchResult, Matcher, MatcherExt,
 };
-// Note: `Http1Fast` and `std::io` are only needed by Task 21. Adding them
-// here would trip the `clippy -D warnings` gate via `unused_imports`.
 
 /// TestRead: a bogus matcher forces the sniff buffer to be at least payload
 /// length before yielding; the exact split between replay and passthrough
@@ -266,4 +265,225 @@ async fn test_http2_fallthrough_absent_header() {
         .expect("must fall through to Any at END_HEADERS")
         .unwrap();
     assert_reads_prefix(&mut conn, H2_PREFACE).await;
+}
+
+/// TestHTTPGoRPC: or(HTTP2, HTTP1Fast) + Any fallback. Three clients:
+/// a plain GET (the second matcher inside the or() decides), a staged
+/// "P"+"OST..." (the first matcher yields NeedMore then Unmatched, so the
+/// or() combinator's NeedMore-propagation path is exercised -- called out
+/// by spec §8), and a raw RPC that no HTTP matcher accepts, falling
+/// through to Any.
+#[tokio::test]
+async fn test_http_go_rpc() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut mux = CMux::new(listener);
+    let httpl = mux.route(Http2::new().or(Http1Fast::new()));
+    let rpcl = mux.route(Any);
+    tokio::spawn(mux.serve());
+    spawn_http1_server(httpl);
+    spawn_echo4_server(rpcl);
+
+    http1_get_ok(addr).await;
+    http1_post_ok_staged(addr).await; // critical: NeedMore inside or() -> second matcher decides
+    echo4_roundtrip(addr).await;
+}
+
+/// TestErrorHandler: an unmatched connection is closed by the mux and the
+/// handler receives NotMatched; subsequent connections keep being served.
+#[tokio::test]
+async fn test_error_handler() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut mux = CMux::new(listener);
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::unbounded_channel();
+    mux.on_error(move |e| {
+        err_tx
+            .send(matches!(e, tokio_cmux::CmuxError::NotMatched { .. }))
+            .unwrap();
+        true
+    });
+    let httpl = mux.route(Http2::new().or(Http1Fast::new()));
+    tokio::spawn(mux.serve());
+    spawn_http1_server(httpl);
+
+    let mut c = TcpStream::connect(addr).await.unwrap();
+    c.write_all(&[0x01, 0x02, 0x03, 0x04]).await.unwrap();
+    assert!(err_rx.recv().await.unwrap(), "expected NotMatched");
+    // The connection is closed by the mux.
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(2), c.read(&mut buf))
+        .await
+        .expect("closed in time")
+        .unwrap();
+    assert_eq!(n, 0);
+
+    // Subsequent connections are served normally.
+    http1_get_ok(addr).await;
+}
+
+/// TestTimeout: the client sends no byte; before the deadline no route
+/// picks the conn up, after the deadline Any catches it and replies
+/// "any"; the Http1 route sees nothing.
+#[tokio::test]
+async fn test_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut mux = CMux::new(listener);
+    mux.sniff_timeout(Duration::from_millis(500));
+    let mut http1 = mux.route(Http1Fast::new());
+    let mut anyl = mux.route(Any);
+    tokio::spawn(mux.serve());
+
+    let any_task = tokio::spawn(async move {
+        let mut conn = anyl.accept().await.unwrap();
+        conn.write_all(b"any").await.unwrap();
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    // No response before the deadline.
+    let mut buf = [0u8; 3];
+    let early = tokio::time::timeout(Duration::from_millis(250), client.read_exact(&mut buf)).await;
+    assert!(early.is_err(), "accepted too fast");
+    // After the deadline the any route's response arrives.
+    tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut buf))
+        .await
+        .expect("timeout fallthrough must happen")
+        .unwrap();
+    assert_eq!(&buf, b"any");
+    any_task.await.unwrap();
+    // The http1 route got nothing.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), http1.accept())
+            .await
+            .is_err()
+    );
+}
+
+/// TestClose.
+#[tokio::test]
+async fn test_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut mux = CMux::new(listener);
+    let mut anyl = mux.route(Any);
+    let handle = mux.handle();
+    let serve = tokio::spawn(mux.serve());
+
+    handle.close();
+    assert!(serve.await.unwrap().is_ok());
+    let err = anyl.accept().await.unwrap_err();
+    assert!(err.get_ref().unwrap().is::<tokio_cmux::ServerClosed>());
+}
+
+/// TestListenerClose: once the root source is exhausted, any already
+/// posted connection must either be taken by the route or closed. Both
+/// outcomes are accepted: the delivery raced ahead of close (Ok), or
+/// delivery lost the race -> ServerClosed + the peer sees EOF.
+#[tokio::test]
+async fn test_listener_close() {
+    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<tokio::io::DuplexStream>>(2);
+    let mut mux = CMux::from_incoming(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let mut anyl = mux.route(Any);
+    tokio::spawn(mux.serve());
+
+    // First connection goes through normally.
+    let (c1, s1) = tokio::io::duplex(64);
+    tx.send(Ok(s1)).await.unwrap();
+    assert!(anyl.accept().await.is_ok());
+    drop(c1);
+
+    // Second connection is enqueued, then the root source is closed.
+    let (mut c2, s2) = tokio::io::duplex(64);
+    tx.send(Ok(s2)).await.unwrap();
+    drop(tx); // source exhausted -> serve returns Ok -> equivalent to close
+
+    match anyl.accept().await {
+        Ok(_) => {} // delivered just in time before close
+        Err(err) => {
+            assert!(err.get_ref().unwrap().is::<tokio_cmux::ServerClosed>());
+            // A conn that was not delivered must be closed -- no leaks.
+            let mut buf = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut buf))
+                .await
+                .expect("must be closed")
+                .unwrap();
+            assert_eq!(n, 0);
+        }
+    }
+}
+
+/// Derived from bench_test.go: concurrent mixed clients, each of the two
+/// routes drains its own traffic correctly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_mixed_clients() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut mux = CMux::new(listener);
+    let httpl = mux.route(Http1Fast::new());
+    let rpcl = mux.route(Any);
+    tokio::spawn(mux.serve());
+    spawn_http1_server(httpl);
+    spawn_echo4_server(rpcl);
+
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        tasks.push(tokio::spawn(http1_get_ok(addr)));
+        tasks.push(tokio::spawn(echo4_roundtrip(addr)));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+}
+
+/// Derived from example_recursive: a MuxListener is fed directly into
+/// from_incoming, and the inner mux re-sniffs the replayed preface --
+/// end-to-end without boxing.
+#[tokio::test]
+async fn test_recursive_mux() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut outer = CMux::new(listener);
+    let h2l = outer.route(Http2::new());
+    let outer_any = outer.route(Any);
+    tokio::spawn(outer.serve());
+    spawn_echo4_server(outer_any);
+
+    let mut inner = CMux::from_incoming(h2l);
+    let mut grpcl = inner.route(Http2HeaderFieldPrefix::new(
+        "content-type",
+        "application/grpc",
+    ));
+    let mut other_h2 = inner.route(Any);
+    tokio::spawn(inner.serve());
+
+    // (a) grpc-shaped h2 -> inner grpc route.
+    let mut ca = TcpStream::connect(addr).await.unwrap();
+    ca.write_all(&h2_client_bytes(
+        &[("content-type", "application/grpc+proto")],
+        END_HEADERS,
+    ))
+    .await
+    .unwrap();
+    let mut conn = tokio::time::timeout(Duration::from_secs(5), grpcl.accept())
+        .await
+        .expect("inner grpc route")
+        .unwrap();
+    assert_reads_prefix(&mut conn, H2_PREFACE).await;
+
+    // (b) other h2 -> inner Any.
+    let mut cb = TcpStream::connect(addr).await.unwrap();
+    cb.write_all(&h2_client_bytes(
+        &[("content-type", "text/html")],
+        END_HEADERS,
+    ))
+    .await
+    .unwrap();
+    let mut conn = tokio::time::timeout(Duration::from_secs(5), other_h2.accept())
+        .await
+        .expect("inner any route")
+        .unwrap();
+    assert_reads_prefix(&mut conn, H2_PREFACE).await;
+
+    // (c) non-h2 -> outer Any.
+    echo4_roundtrip(addr).await;
 }
