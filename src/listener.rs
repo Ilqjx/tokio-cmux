@@ -175,15 +175,48 @@ mod tests {
         assert!(item.is_none());
     }
 
-    /// A pending accept is woken by cancel (not left hanging forever).
+    /// Stream side of the close race: a connection already queued when the
+    /// token is already cancelled is drained, not yielded, on the very first
+    /// poll_next (mirrors accept()'s cancel_drains_queue_and_errors).
+    #[tokio::test]
+    async fn stream_cancel_drains_queue_before_first_poll() {
+        use futures_core::Stream;
+        use std::pin::Pin;
+
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut l = MuxListener::new(rx, cancel.clone());
+
+        let (mut far, near) = tokio::io::duplex(8);
+        tx.send(crate::MuxConn::new(Bytes::new(), near))
+            .await
+            .unwrap();
+        cancel.cancel();
+
+        let item = std::future::poll_fn(|cx| Pin::new(&mut l).poll_next(cx)).await;
+        assert!(item.is_none());
+        // The queued connection was dropped by drain() -> the peer reads EOF.
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 1];
+        assert_eq!(far.read(&mut buf).await.unwrap(), 0);
+    }
+
+    /// A pending accept is woken by cancel (not left hanging forever). The
+    /// timeout turns a regressed lost-wakeup from an indefinite hang into a
+    /// fast, clear failure.
     #[tokio::test]
     async fn pending_accept_woken_by_cancel() {
+        use std::time::Duration;
+
         let cancel = CancellationToken::new();
         let (_tx, rx) = tokio::sync::mpsc::channel::<crate::MuxConn<DuplexStream>>(1);
         let mut l = MuxListener::new(rx, cancel.clone());
         let h = tokio::spawn(async move { l.accept().await });
         tokio::task::yield_now().await;
         cancel.cancel();
-        assert!(h.await.unwrap().is_err());
+        let result = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("accept must be woken by cancel, not hang");
+        assert!(result.unwrap().is_err());
     }
 }
