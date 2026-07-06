@@ -353,8 +353,11 @@ async fn write_emit<IO: AsyncWrite + Unpin>(io: &mut IO, bytes: &[u8]) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::CmuxError;
     use crate::matcher::MatchResult;
     use crate::matchers::{Any, Http1Fast};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A finite source, once exhausted, makes serve return Ok immediately and
@@ -482,5 +485,91 @@ mod tests {
         conn.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hi");
         handle.close();
+    }
+
+    /// All routes fail to match: the connection is closed, the handler
+    /// receives NotMatched (with peer_addr), and returning true lets serve
+    /// keep servicing subsequent connections.
+    #[tokio::test]
+    async fn not_matched_reports_and_continues() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut mux = CMux::new(listener);
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        mux.on_error(move |e| {
+            if let CmuxError::NotMatched { peer_addr } = e {
+                seen_tx.send(peer_addr.is_some()).unwrap();
+            }
+            true
+        });
+        let mut h1 = mux.route(Http1Fast::new());
+        tokio::spawn(mux.serve());
+
+        // First connection: garbage bytes -> NotMatched -> closed (EOF).
+        let mut c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c1.write_all(&[0x01, 0x02, 0x03]).await.unwrap();
+        c1.shutdown().await.unwrap(); // trigger eof so Http1Fast bails to Unmatched
+        assert!(seen_rx.recv().await.unwrap(), "peer_addr should be Some");
+        let mut buf = [0u8; 1];
+        assert_eq!(c1.read(&mut buf).await.unwrap(), 0, "conn must be closed");
+
+        // Second connection is served normally.
+        let mut c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c2.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        assert!(h1.accept().await.is_ok());
+    }
+
+    /// handler returning false -> serve() returns the error that triggered
+    /// the exit (intentional difference from Go, which returns the failure
+    /// of the next Accept instead).
+    #[tokio::test]
+    async fn handler_false_exits_serve_with_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut mux = CMux::new(listener);
+        mux.on_error(|_| false);
+        let _r = mux.route(Http1Fast::new());
+        let serve = tokio::spawn(mux.serve());
+
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"nope").await.unwrap();
+        c.shutdown().await.unwrap();
+
+        let result = serve.await.unwrap();
+        assert!(matches!(result, Err(CmuxError::NotMatched { .. })));
+    }
+
+    /// Transient Accept error (ConnectionReset): handler true -> keep
+    /// serving. Non-transient: even with handler true, serve exits.
+    #[tokio::test]
+    async fn accept_error_transient_gate() {
+        // Transient -> skip the error item and consume the next connection.
+        let (mut client, server) = tokio::io::duplex(64);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let mut mux = CMux::from_incoming(incoming_from(vec![
+            Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+            Ok(server),
+        ]));
+        mux.on_error(move |e| {
+            assert!(matches!(e, CmuxError::Accept(_)));
+            calls2.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let mut anyl = mux.route(Any);
+        tokio::spawn(mux.serve());
+        client.write_all(b"x").await.unwrap();
+        assert!(anyl.accept().await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Non-transient -> serve returns Err(Accept). The pending tail on
+        // incoming_from does not affect this: the error comes first.
+        let mut mux = CMux::from_incoming(incoming_from(vec![Err(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        ))]));
+        mux.on_error(|_| true);
+        let _l = mux.route(Any);
+        let result = mux.serve().await;
+        assert!(matches!(result, Err(CmuxError::Accept(_))));
     }
 }
