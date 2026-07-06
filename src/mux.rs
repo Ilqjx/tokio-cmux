@@ -194,6 +194,11 @@ where
         let (err_tx, mut err_rx) = mpsc::unbounded_channel::<CmuxError>();
 
         loop {
+            // Priority: shutdown first, then drain already-reported errors,
+            // then admit new work. Since err_rx is fed only by in-flight
+            // sniff tasks spawned from the incoming branch, its rate is
+            // self-limited by past accepts -- cancel and incoming cannot be
+            // starved by an error flood.
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok(()),
