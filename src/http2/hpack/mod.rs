@@ -62,7 +62,13 @@ fn read_string(buf: &[u8]) -> Result<Option<(Vec<u8>, usize)>, HpackError> {
     };
     let len = usize::try_from(len).map_err(|_| HpackError)?;
     let huff = buf[0] & 0x80 != 0;
-    let Some(raw) = buf.get(consumed..consumed + len) else {
+    // checked_add: a declared length near usize::MAX (only reachable on
+    // 32-bit targets, where u64 -> usize above doesn't already reject it)
+    // could wrap the end offset. Such a string can never be satisfied by
+    // any buffer, so a hard error (-> Unmatched) is the right terminal
+    // state rather than asking for more bytes forever.
+    let end = consumed.checked_add(len).ok_or(HpackError)?;
+    let Some(raw) = buf.get(consumed..end) else {
         return Ok(None);
     };
     let s = if huff {
@@ -70,7 +76,7 @@ fn read_string(buf: &[u8]) -> Result<Option<(Vec<u8>, usize)>, HpackError> {
     } else {
         raw.to_vec()
     };
-    Ok(Some((s, consumed + len)))
+    Ok(Some((s, end)))
 }
 
 /// The dynamic table (RFC 7541 §2.3.2 / §4). `entries` holds (name, value)
@@ -194,14 +200,22 @@ impl HpackDecoder {
     fn run(&mut self, buf: &[u8], emit: &mut dyn FnMut(&[u8], &[u8])) -> Result<usize, HpackError> {
         let mut pos = 0usize;
         while pos < buf.len() {
-            match self.parse_one(&buf[pos..], emit)? {
-                Some(consumed) => {
+            match self.parse_one(&buf[pos..], emit) {
+                Ok(Some(consumed)) => {
                     pos += consumed;
                     // Mirrors Go clearing firstField right after the first
                     // representation of a block is fully parsed.
                     self.first_field = false;
                 }
-                None => break, // trailing incomplete representation
+                // Trailing incomplete representation (Go's errNeedMore),
+                // the only outcome that leaves firstField untouched.
+                Ok(None) => break,
+                Err(e) => {
+                    // Go clears firstField on any non-needMore outcome,
+                    // fatal errors included, before surfacing the error.
+                    self.first_field = false;
+                    return Err(e);
+                }
             }
         }
         Ok(pos)
@@ -807,6 +821,25 @@ mod decoder_tests {
         // first, and the table is non-empty from the previous insert, so
         // this must fail.
         assert!(d.decode_fragment(&frag, &mut |_, _| {}).is_err());
+    }
+
+    /// After a fatal parse error the block is no longer at its beginning: a
+    /// size update on the (misused, but not prevented) reused decoder must be
+    /// rejected — mirrors Go clearing firstField on any non-needMore outcome.
+    #[test]
+    fn size_update_rejected_after_parse_error() {
+        let mut d = HpackDecoder::new(4096);
+        // Grow the table so the size == 0 leniency branch does not apply.
+        d.decode_fragment(
+            &hex("400a 6375 7374 6f6d 2d6b 6579 0c63 7573 746f 6d2d 7661 6c75 65"),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        d.finish().unwrap();
+        // New block: first representation is index 0 -> fatal error.
+        assert!(d.decode_fragment(&[0x80], &mut |_, _| {}).is_err());
+        // A size update afterwards is not at block start -> rejected.
+        assert!(d.decode_fragment(&[0x20], &mut |_, _| {}).is_err());
     }
 
     /// Index 0 is always invalid; an index past the end of static+dynamic
