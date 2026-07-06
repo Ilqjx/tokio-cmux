@@ -56,12 +56,8 @@ impl fmt::Display for ServerClosed {
 
 impl std::error::Error for ServerClosed {}
 
-// `server_closed_err`/`is_transient_accept`/`is_fd_exhaustion` have no
-// callers yet: they're wired into the accept loop in Task 15 (MuxListener)
-// and Task 16 (CMux::serve). Without `allow(dead_code)` here,
-// `cargo clippy --all-targets -- -D warnings` fails on this module in
-// isolation. Remove these attributes once those tasks land.
-#[allow(dead_code)]
+// Used by listener.rs (Task 15, `MuxListener::accept`/`Stream::poll_next`)
+// since this task landed.
 pub(crate) fn server_closed_err() -> io::Error {
     // io::Error::other rather than new(ErrorKind::Other, ..): clippy::io_other_error.
     io::Error::other(ServerClosed)
@@ -72,6 +68,12 @@ pub(crate) fn server_closed_err() -> io::Error {
 /// recognized via raw_os_error, otherwise serve would exit on fd
 /// exhaustion while Go keeps serving (design doc §4 explicitly
 /// requires this).
+//
+// `is_transient_accept`/`is_fd_exhaustion` have no callers yet: they're
+// wired into the accept loop in Task 16 (CMux::serve). Without
+// `allow(dead_code)` here, `cargo clippy --all-targets -- -D warnings`
+// fails on this module in isolation. Remove these attributes once that
+// task lands.
 #[allow(dead_code)]
 pub(crate) fn is_transient_accept(e: &io::Error) -> bool {
     matches!(

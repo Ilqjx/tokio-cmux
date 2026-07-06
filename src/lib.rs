@@ -9,11 +9,13 @@
 mod conn;
 mod error;
 mod http2;
+mod listener;
 mod matcher;
 pub mod matchers;
 
 pub use conn::MuxConn;
 pub use error::{CmuxError, ServerClosed};
+pub use listener::MuxListener;
 pub use matcher::{MatchResult, Matcher, MatcherExt, Or};
 pub use matchers::{
     Any, Http1, Http1Fast, Http1HeaderField, Http1HeaderFieldPrefix, Http2, Http2HeaderField,

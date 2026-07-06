@@ -1,0 +1,189 @@
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use futures_core::Stream;
+use tokio::sync::mpsc;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+
+use crate::conn::MuxConn;
+use crate::error::server_closed_err;
+
+/// Virtual listener for one route. Obtain from
+/// [`CMux::route`](crate::CMux::route).
+///
+/// Implements `Stream<Item = io::Result<MuxConn<IO>>>`, so it can be fed
+/// straight to tonic's `serve_with_incoming` / hyper / axum; it also
+/// offers an [`accept`]-style API. After the mux closes: `accept()`
+/// returns an `io::Error` carrying [`ServerClosed`](crate::ServerClosed);
+/// as a Stream it terminates.
+///
+/// Draining is lazy: after close, queued connections are closed on the
+/// **next** `accept()`/poll; if you neither poll nor drop the listener
+/// after close, the queued sockets stay open.
+///
+/// [`accept`]: MuxListener::accept
+pub struct MuxListener<IO> {
+    rx: mpsc::Receiver<MuxConn<IO>>,
+    cancel: CancellationToken,
+    cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl<IO> MuxListener<IO> {
+    // No callers yet outside `#[cfg(test)]`: the real construction site is
+    // `CMux::route`, wired up in Task 16. Without `allow(dead_code)` here,
+    // `cargo clippy --all-targets -- -D warnings` fails on this module in
+    // isolation (same situation as conn.rs's `MuxConn::new` and error.rs's
+    // helpers). Remove this attribute once that task lands.
+    #[allow(dead_code)]
+    pub(crate) fn new(rx: mpsc::Receiver<MuxConn<IO>>, cancel: CancellationToken) -> Self {
+        let cancelled = Box::pin(cancel.clone().cancelled_owned());
+        MuxListener {
+            rx,
+            cancel,
+            cancelled,
+        }
+    }
+
+    /// Accept the next matched connection.
+    pub async fn accept(&mut self) -> io::Result<MuxConn<IO>> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                self.drain();
+                Err(server_closed_err())
+            }
+            conn = self.rx.recv() => conn.ok_or_else(server_closed_err),
+        }
+    }
+
+    /// Drain the queue after close: dropping the queued connections closes
+    /// their underlying sockets (mirrors Go Serve's deferred drain).
+    fn drain(&mut self) {
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
+impl<IO> Stream for MuxListener<IO> {
+    type Item = io::Result<MuxConn<IO>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.cancelled.as_mut().poll(cx).is_ready() {
+            self.drain();
+            return Poll::Ready(None);
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(conn)) => Poll::Ready(Some(Ok(conn))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<IO> std::fmt::Debug for MuxListener<IO> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuxListener").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ServerClosed;
+    use bytes::Bytes;
+    use tokio::io::DuplexStream;
+    use tokio_util::sync::CancellationToken;
+
+    fn pair(
+        cap: usize,
+    ) -> (
+        tokio::sync::mpsc::Sender<crate::MuxConn<DuplexStream>>,
+        MuxListener<DuplexStream>,
+    ) {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(cap);
+        (tx, MuxListener::new(rx, cancel))
+    }
+
+    fn dummy_conn() -> crate::MuxConn<DuplexStream> {
+        let (_far, near) = tokio::io::duplex(8);
+        crate::MuxConn::new(Bytes::new(), near)
+    }
+
+    #[tokio::test]
+    async fn accept_delivers_queued_conn() {
+        let (tx, mut l) = pair(4);
+        tx.send(dummy_conn()).await.unwrap();
+        assert!(l.accept().await.is_ok());
+    }
+
+    /// All senders dropped (serve exited) -> accept reports ServerClosed.
+    #[tokio::test]
+    async fn accept_errors_when_senders_dropped() {
+        let (tx, mut l) = pair(4);
+        drop(tx);
+        let err = l.accept().await.unwrap_err();
+        assert!(err.get_ref().unwrap().is::<ServerClosed>());
+    }
+
+    /// Cancellation token fires -> accept reports ServerClosed and the
+    /// queued connections are drained closed.
+    #[tokio::test]
+    async fn cancel_drains_queue_and_errors() {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut l = MuxListener::new(rx, cancel.clone());
+
+        let (mut far, near) = tokio::io::duplex(8);
+        tx.send(crate::MuxConn::new(Bytes::new(), near))
+            .await
+            .unwrap();
+        cancel.cancel();
+
+        let err = l.accept().await.unwrap_err();
+        assert!(err.get_ref().unwrap().is::<ServerClosed>());
+        // The queued connection was dropped -> the peer reads EOF.
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 1];
+        assert_eq!(far.read(&mut buf).await.unwrap(), 0);
+    }
+
+    /// Stream semantics: yields Ok items normally, terminates (None) after close.
+    #[tokio::test]
+    async fn stream_yields_then_terminates() {
+        use futures_core::Stream;
+        use std::pin::Pin;
+
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut l = MuxListener::new(rx, cancel.clone());
+        tx.send(dummy_conn()).await.unwrap();
+
+        let item = std::future::poll_fn(|cx| Pin::new(&mut l).poll_next(cx)).await;
+        assert!(matches!(item, Some(Ok(_))));
+
+        cancel.cancel();
+        let item = std::future::poll_fn(|cx| Pin::new(&mut l).poll_next(cx)).await;
+        assert!(item.is_none());
+
+        // Senders dropped also terminates.
+        let (tx2, rx2) = tokio::sync::mpsc::channel::<crate::MuxConn<DuplexStream>>(1);
+        let mut l2 = MuxListener::new(rx2, CancellationToken::new());
+        drop(tx2);
+        let item = std::future::poll_fn(|cx| Pin::new(&mut l2).poll_next(cx)).await;
+        assert!(item.is_none());
+    }
+
+    /// A pending accept is woken by cancel (not left hanging forever).
+    #[tokio::test]
+    async fn pending_accept_woken_by_cancel() {
+        let cancel = CancellationToken::new();
+        let (_tx, rx) = tokio::sync::mpsc::channel::<crate::MuxConn<DuplexStream>>(1);
+        let mut l = MuxListener::new(rx, cancel.clone());
+        let h = tokio::spawn(async move { l.accept().await });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        assert!(h.await.unwrap().is_err());
+    }
+}
