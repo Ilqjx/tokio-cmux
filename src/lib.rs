@@ -12,4 +12,4 @@ pub mod matchers;
 
 pub use error::{CmuxError, ServerClosed};
 pub use matcher::{MatchResult, Matcher, MatcherExt, Or};
-pub use matchers::{Any, Prefix};
+pub use matchers::{Any, Prefix, Tls, TlsVersion};
