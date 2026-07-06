@@ -4,3 +4,5 @@
 // attribute once Task 13 lands.
 #[allow(dead_code)]
 pub(crate) mod frame;
+#[allow(dead_code)]
+pub(crate) mod hpack;
