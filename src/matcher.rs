@@ -19,7 +19,7 @@ pub enum MatchResult {
 /// A sans-io protocol matcher: a synchronous state machine that never
 /// touches the socket.
 ///
-/// # Contract（规范性要求，实现新匹配器前必读）
+/// # Contract (normative — read before implementing a new matcher)
 ///
 /// - `data` is the **entire** accumulated sniff buffer so far (not a
 ///   delta), and it is append-only across calls for one connection.
@@ -93,7 +93,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
 
-    /// 闭包匹配器可直接当 Matcher 用。
+    /// A closure can be used directly as a Matcher.
     #[test]
     fn closure_is_matcher() {
         let mut m = |data: &[u8], _eof: bool| {
@@ -110,14 +110,14 @@ mod tests {
         assert_eq!(m.advance(b"abc", false), MatchResult::Matched);
     }
 
-    /// dyn Matcher 对象安全（mux 内部按 Box<dyn Matcher> 持有）。
+    /// dyn Matcher is object-safe (the mux holds matchers internally as Box<dyn Matcher>).
     #[test]
     fn object_safe() {
         let mut boxed: Box<dyn Matcher> = Box::new(|_: &[u8], _: bool| MatchResult::Matched);
         assert_eq!(boxed.advance(b"", false), MatchResult::Matched);
     }
 
-    /// or(): m1 未终态期间 m2 绝不被咨询；m1 的 NeedMore/emit 原样外传。
+    /// or(): before m1 reaches a terminal state, m2 is never consulted; m1's NeedMore/emit passes through untouched.
     #[test]
     fn or_drives_first_to_terminal_state_first() {
         let first = |data: &[u8], _eof: bool| {
@@ -129,7 +129,7 @@ mod tests {
                 MatchResult::Unmatched
             }
         };
-        // 若 m2 在 m1 终态前被咨询，m2 会先 Matched，测试即失败。
+        // If m2 were consulted before m1 reaches a terminal state, it would match first and the test would fail.
         let second = |_: &[u8], _: bool| MatchResult::Matched;
         let mut or = first.or(second);
 
@@ -139,11 +139,11 @@ mod tests {
                 emit: Some(Bytes::from_static(b"S"))
             }
         );
-        // m1 在本次调用内 Unmatched → 同一次调用内立刻轮到 m2 → Matched。
+        // m1 returns Unmatched within this call -> m2 is consulted immediately in the same call -> Matched.
         assert_eq!(or.advance(b"ab", false), MatchResult::Matched);
     }
 
-    /// or(): m1 一旦 Unmatched，后续调用只走 m2（不再重放 m1）。
+    /// or(): once m1 is Unmatched, subsequent calls go only to m2 (m1 is never replayed).
     #[test]
     fn or_sticks_to_second_after_first_unmatches() {
         let mut first_calls = 0usize;
@@ -168,7 +168,7 @@ mod tests {
         assert_eq!(or.advance(b"ab", false), MatchResult::Matched);
     }
 
-    /// or() 链：Go TestMultipleMatchers 语义（unmatch, match, unmatch）。
+    /// or() chain: mirrors Go's TestMultipleMatchers semantics (unmatch, match, unmatch).
     #[test]
     fn or_chain_three() {
         let unmatch = |_: &[u8], _: bool| MatchResult::Unmatched;

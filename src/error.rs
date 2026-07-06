@@ -63,13 +63,15 @@ impl std::error::Error for ServerClosed {}
 // isolation. Remove these attributes once those tasks land.
 #[allow(dead_code)]
 pub(crate) fn server_closed_err() -> io::Error {
-    // io::Error::other 而非 new(ErrorKind::Other, ..)：clippy::io_other_error。
+    // io::Error::other rather than new(ErrorKind::Other, ..): clippy::io_other_error.
     io::Error::other(ServerClosed)
 }
 
-/// Go 的 `net.Error.Temporary()` 对齐判定：ErrorKind 白名单之外，还必须
-/// 经 raw_os_error 识别 EMFILE/ENFILE（fd 耗尽），否则 fd 耗尽时 serve 退出
-/// 而 Go 继续服务（设计文档 §4 明确要求）。
+/// Mirrors Go's `net.Error.Temporary()` classification: beyond the
+/// ErrorKind whitelist, EMFILE/ENFILE (fd exhaustion) must also be
+/// recognized via raw_os_error, otherwise serve would exit on fd
+/// exhaustion while Go keeps serving (design doc §4 explicitly
+/// requires this).
 #[allow(dead_code)]
 pub(crate) fn is_transient_accept(e: &io::Error) -> bool {
     matches!(
