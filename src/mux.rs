@@ -354,10 +354,12 @@ async fn write_emit<IO: AsyncWrite + Unpin>(io: &mut IO, bytes: &[u8]) -> io::Re
 mod tests {
     use super::*;
     use crate::error::CmuxError;
+    use crate::error::ServerClosed;
     use crate::matcher::MatchResult;
     use crate::matchers::{Any, Http1Fast};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A finite source, once exhausted, makes serve return Ok immediately and
@@ -575,5 +577,127 @@ mod tests {
         let _l = mux.route(Any);
         let result = mux.serve().await;
         assert!(matches!(result, Err(CmuxError::Accept(_))));
+    }
+
+    /// Timeout semantics (per-test port of Go's TestTimeout): when the
+    /// deadline fires, undecided matchers get one final call with eof=true,
+    /// Http1Fast yields, and Any picks up the connection.
+    #[tokio::test]
+    async fn sniff_timeout_forces_eof_fallthrough() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut mux = CMux::new(listener);
+        mux.sniff_timeout(Duration::from_millis(200));
+        let mut h1 = mux.route(Http1Fast::new());
+        let mut anyl = mux.route(Any);
+        tokio::spawn(mux.serve());
+
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Send nothing. Before the deadline nobody should get the conn.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), anyl.accept())
+                .await
+                .is_err(),
+            "accepted too fast"
+        );
+        // After the deadline Any catches it.
+        let conn = tokio::time::timeout(Duration::from_secs(2), anyl.accept())
+            .await
+            .expect("deadline")
+            .expect("accept");
+        drop(conn);
+        // Http1 route sees nothing.
+        assert!(tokio::time::timeout(Duration::from_millis(50), h1.accept())
+            .await
+            .is_err());
+    }
+
+    /// close(): serve returns Ok(()), listener reports ServerClosed,
+    /// idempotent.
+    #[tokio::test]
+    async fn close_is_clean_and_idempotent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut mux = CMux::new(listener);
+        let mut anyl = mux.route(Any);
+        let handle = mux.handle();
+        let serve = tokio::spawn(mux.serve());
+
+        handle.close();
+        handle.close(); // idempotent
+        assert_eq!(serve.await.unwrap().ok(), Some(()));
+        let err = anyl.accept().await.unwrap_err();
+        assert!(err.get_ref().unwrap().is::<ServerClosed>());
+    }
+
+    /// close drains queued connections (Go's drain logic): connections
+    /// already delivered to a route but not yet accepted are closed.
+    #[tokio::test]
+    async fn close_drains_queued_connections() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut mux = CMux::new(listener);
+        let mut anyl = mux.route(Any);
+        let handle = mux.handle();
+        tokio::spawn(mux.serve());
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        // Wait for the conn to land in the route queue (Any matches
+        // immediately, no extra bytes needed).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        handle.close();
+
+        // accept errors out and drains the queue -> client sees the conn
+        // closed. Accept either EOF (n=0 from a clean FIN) or a
+        // ConnectionReset (RST when the kernel closes with unread receive
+        // data, which BSD-derived stacks like darwin do). Both mean the
+        // queued connection was drained.
+        assert!(anyl.accept().await.is_err());
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("closed in time");
+        match read {
+            Ok(0) => {}
+            Ok(n) => panic!("unexpected read of {n} bytes; queue was not drained"),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("unexpected read error: {e}"),
+        }
+    }
+
+    /// Intentional difference from Go (which finishes matching then discards):
+    /// on close, connections still in the sniffing phase are aborted
+    /// immediately and never delivered.
+    #[tokio::test]
+    async fn close_aborts_inflight_sniffing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut mux = CMux::new(listener);
+        let mut h1 = mux.route(Http1Fast::new()); // no input -> stays NeedMore forever
+        let handle = mux.handle();
+        tokio::spawn(mux.serve());
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await; // enter sniffing
+        handle.close();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("aborted in time")
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(h1.accept().await.is_err());
+    }
+
+    /// Dropping CMux without calling serve() is equivalent to close()
+    /// (Drop guard semantics).
+    #[tokio::test]
+    async fn drop_without_serve_closes_listeners() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut mux = CMux::new(listener);
+        let mut anyl = mux.route(Any);
+        drop(mux);
+        let err = anyl.accept().await.unwrap_err();
+        assert!(err.get_ref().unwrap().is::<ServerClosed>());
     }
 }
