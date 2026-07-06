@@ -649,9 +649,10 @@ mod tests {
 
         // accept errors out and drains the queue -> client sees the conn
         // closed. Accept either EOF (n=0 from a clean FIN) or a
-        // ConnectionReset (RST when the kernel closes with unread receive
-        // data, which BSD-derived stacks like darwin do). Both mean the
-        // queued connection was drained.
+        // ConnectionReset -- the standard POSIX behavior when a socket
+        // with unread receive data is closed (the client wrote "x" that
+        // the drained server never read). Both mean the queued
+        // connection was drained.
         assert!(anyl.accept().await.is_err());
         let mut buf = [0u8; 1];
         let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
@@ -689,8 +690,12 @@ mod tests {
         assert!(h1.accept().await.is_err());
     }
 
-    /// Dropping CMux without calling serve() is equivalent to close()
-    /// (Drop guard semantics).
+    /// Dropping CMux without calling serve() is equivalent to close().
+    /// Mechanism: dropping CMux drops each Route.tx, so MuxListener::accept
+    /// resolves via its senders-dropped branch (rx.recv() -> None) rather
+    /// than through cancellation -- the serve()-local DropGuard never runs
+    /// because serve() itself never ran. The design doc explicitly relies
+    /// on this: no persistent DropGuard field is needed on CMux.
     #[tokio::test]
     async fn drop_without_serve_closes_listeners() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
