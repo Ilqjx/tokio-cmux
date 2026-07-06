@@ -6,11 +6,13 @@
 //!
 //! Port of the Go library [soheilhy/cmux](https://github.com/soheilhy/cmux).
 
+mod conn;
 mod error;
 mod http2;
 mod matcher;
 pub mod matchers;
 
+pub use conn::MuxConn;
 pub use error::{CmuxError, ServerClosed};
 pub use matcher::{MatchResult, Matcher, MatcherExt, Or};
 pub use matchers::{
