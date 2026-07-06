@@ -508,7 +508,10 @@ mod tests {
         // First connection: garbage bytes -> NotMatched -> closed (EOF).
         let mut c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
         c1.write_all(&[0x01, 0x02, 0x03]).await.unwrap();
-        c1.shutdown().await.unwrap(); // trigger eof so Http1Fast bails to Unmatched
+        // Shutdown after the garbage: Http1Fast already Unmatched on the
+        // first mismatched byte (0x01); the shutdown just makes the
+        // trailing c1.read() == 0 assertion deterministic.
+        c1.shutdown().await.unwrap();
         assert!(seen_rx.recv().await.unwrap(), "peer_addr should be Some");
         let mut buf = [0u8; 1];
         assert_eq!(c1.read(&mut buf).await.unwrap(), 0, "conn must be closed");
@@ -544,7 +547,7 @@ mod tests {
     #[tokio::test]
     async fn accept_error_transient_gate() {
         // Transient -> skip the error item and consume the next connection.
-        let (mut client, server) = tokio::io::duplex(64);
+        let (client, server) = tokio::io::duplex(64);
         let calls = Arc::new(AtomicUsize::new(0));
         let calls2 = calls.clone();
         let mut mux = CMux::from_incoming(incoming_from(vec![
@@ -558,7 +561,8 @@ mod tests {
         });
         let mut anyl = mux.route(Any);
         tokio::spawn(mux.serve());
-        client.write_all(b"x").await.unwrap();
+        // Any matches unconditionally without reading; no writes needed.
+        drop(client);
         assert!(anyl.accept().await.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
