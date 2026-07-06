@@ -1,3 +1,4 @@
+mod huffman;
 mod tables;
 
 // After Task 12 wires up the decoder, STATIC_TABLE etc. are all used;
