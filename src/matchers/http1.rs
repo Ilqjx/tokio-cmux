@@ -49,7 +49,10 @@ impl Matcher for Http1Fast {
 /// other matchers.
 const MAX_HTTP1_LINE: usize = 4096;
 /// Safety cap for the header matchers (intentional difference: Go's
-/// `http.ReadRequest` code path has no actual limit here).
+/// `http.ReadRequest` has no limit). Note the sans-io contract re-parses the
+/// whole buffer on every advance, so a connection dripping one byte at a
+/// time costs O(n^2) work (bounded, but steep) before the cap rejects it;
+/// the connection-level backstop is `CMux::sniff_timeout`.
 const MAX_HTTP1_HEADER_READ: usize = 1 << 20;
 /// Header slots for a single `httparse` parse call. Exceeding this is
 /// Unmatched (intentional difference; Go has no such cap).
@@ -60,6 +63,11 @@ const MAX_HEADERS: usize = 128;
 /// `Unmatched`; at EOF the buffered bytes are retried as a full line even
 /// without a CRLF (Go parity: `bufio.ReadLine` returns a truncated final
 /// line with no error at real EOF).
+///
+/// Slightly stricter than Go's hand-rolled parser: only `HTTP/1.0`/`HTTP/1.1`
+/// version literals are accepted and method tokens are validated per
+/// RFC 7230 (`httparse` grammar), so malformed lines Go would tolerate are
+/// `Unmatched` here.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Http1;
 
@@ -476,5 +484,14 @@ mod tests {
             m.advance(b"GET / HTTP/1.1\r\nX-Tenant: staging\r\n", true),
             MatchResult::Unmatched
         );
+    }
+
+    /// trim_ows itself must trim, independent of httparse's own value trimming.
+    #[test]
+    fn trim_ows_direct() {
+        assert_eq!(trim_ows(b" \t staging \t "), b"staging");
+        assert_eq!(trim_ows(b"staging"), b"staging");
+        assert_eq!(trim_ows(b""), b"");
+        assert_eq!(trim_ows(b" \t "), b"");
     }
 }
