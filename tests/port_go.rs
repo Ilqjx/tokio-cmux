@@ -397,8 +397,24 @@ async fn test_listener_close() {
     tx.send(Ok(s2)).await.unwrap();
     drop(tx); // source exhausted -> serve returns Ok -> equivalent to close
 
+    // Both outcomes are accepted so the test does not lock in a specific
+    // race outcome of the underlying serve() shutdown ordering. Under the
+    // current implementation the Err branch is what actually fires (source
+    // exhaustion cancels the token before the sniff task delivers), but
+    // either branch must leave the peer connection observably closed --
+    // that is the real invariant.
     match anyl.accept().await {
-        Ok(_) => {} // delivered just in time before close
+        Ok(conn) => {
+            // Delivered just in time before close; drop the conn and
+            // confirm the peer observes EOF.
+            drop(conn);
+            let mut buf = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut buf))
+                .await
+                .expect("must be closed")
+                .unwrap();
+            assert_eq!(n, 0);
+        }
         Err(err) => {
             assert!(err.get_ref().unwrap().is::<tokio_cmux::ServerClosed>());
             // A conn that was not delivered must be closed -- no leaks.
