@@ -14,5 +14,7 @@ pub mod matchers;
 pub use error::{CmuxError, ServerClosed};
 pub use matcher::{MatchResult, Matcher, MatcherExt, Or};
 pub use matchers::{
-    Any, Http1, Http1Fast, Http1HeaderField, Http1HeaderFieldPrefix, Prefix, Tls, TlsVersion,
+    Any, Http1, Http1Fast, Http1HeaderField, Http1HeaderFieldPrefix, Http2, Http2HeaderField,
+    Http2HeaderFieldPrefix, Http2HeaderFieldPrefixSendSettings, Http2HeaderFieldSendSettings,
+    Prefix, Tls, TlsVersion,
 };
