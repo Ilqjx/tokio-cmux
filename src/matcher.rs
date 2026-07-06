@@ -33,6 +33,9 @@ pub enum MatchResult {
 /// - `eof == true` means no more data will arrive (peer closed or sniff
 ///   timeout fired): decide from what you have; if undecidable, return
 ///   `Unmatched`.
+/// - Once `advance` returns `Matched` or `Unmatched` the mux stops calling
+///   it for that connection; behavior of further calls is unspecified, so
+///   implementations need not be idempotent past a terminal verdict.
 pub trait Matcher: Send + 'static {
     /// Feed the accumulated buffer, get a three-state verdict.
     fn advance(&mut self, data: &[u8], eof: bool) -> MatchResult;
@@ -176,5 +179,29 @@ mod tests {
         let unmatch2 = |_: &[u8], _: bool| MatchResult::Unmatched;
         let mut m = unmatch.or(matched).or(unmatch2);
         assert_eq!(m.advance(b"x", false), MatchResult::Matched);
+    }
+
+    /// or(): both sides unmatched -> the combinator itself reports Unmatched.
+    #[test]
+    fn or_unmatches_when_both_unmatch() {
+        let unmatch = |_: &[u8], _: bool| MatchResult::Unmatched;
+        let unmatch2 = |_: &[u8], _: bool| MatchResult::Unmatched;
+        let mut m = unmatch.or(unmatch2);
+        assert_eq!(m.advance(b"x", false), MatchResult::Unmatched);
+    }
+
+    /// or(): eof flag propagates to the second matcher in the same call.
+    #[test]
+    fn or_propagates_eof_to_second() {
+        let first = |_: &[u8], _: bool| MatchResult::Unmatched;
+        let second = |_: &[u8], eof: bool| {
+            if eof {
+                MatchResult::Matched
+            } else {
+                MatchResult::Unmatched
+            }
+        };
+        let mut m = first.or(second);
+        assert_eq!(m.advance(b"x", true), MatchResult::Matched);
     }
 }
