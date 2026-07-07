@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Connection multiplexer for Tokio: sniff the first bytes of each connection and route gRPC, HTTP/1, HTTP/2, TLS servers on one port. A port of soheilhy/cmux."
-repository = "https://github.com/taosdata/tokio-cmux"
+repository = "https://github.com/Ilqjx/tokio-cmux"
 keywords = ["tokio", "multiplexer", "grpc", "http2", "listener"]
 categories = ["network-programming", "asynchronous"]
 
