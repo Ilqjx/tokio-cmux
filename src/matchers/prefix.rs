@@ -14,6 +14,11 @@ pub struct Prefix {
 impl Prefix {
     /// Build from a non-empty pattern set.
     ///
+    /// Note: an empty *pattern string* (e.g. `Prefix::new([""])`) has
+    /// `max_len == 0` and matches every connection, behaving like
+    /// [`Any`](crate::Any) — same as Go cmux. This is distinct from an empty
+    /// *pattern set*, which panics (see below).
+    ///
     /// # Panics
     /// Panics if `patterns` is empty.
     pub fn new<I, P>(patterns: I) -> Self

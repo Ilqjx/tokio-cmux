@@ -56,8 +56,7 @@ impl fmt::Display for ServerClosed {
 
 impl std::error::Error for ServerClosed {}
 
-// Used by listener.rs (Task 15, `MuxListener::accept`/`Stream::poll_next`)
-// since this task landed.
+// Used by `MuxListener::accept` and `Stream::poll_next` in listener.rs.
 pub(crate) fn server_closed_err() -> io::Error {
     // io::Error::other rather than new(ErrorKind::Other, ..): clippy::io_other_error.
     io::Error::other(ServerClosed)
