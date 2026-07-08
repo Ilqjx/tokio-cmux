@@ -34,7 +34,10 @@ fn tree() -> &'static Node {
 /// bits that are not all ones (must be an EOS prefix, RFC 7541 §5.2).
 pub(crate) fn decode(input: &[u8]) -> Result<Vec<u8>, HuffmanError> {
     let root = tree();
-    let mut out = Vec::with_capacity(input.len() * 8 / 5);
+    // saturating_mul: the live path is frame-bounded, but `decode` is
+    // pub(crate) and hit directly by tests; a plain `* 8` would panic on
+    // multiply overflow in debug builds for a >512 MB input on a 32-bit target.
+    let mut out = Vec::with_capacity(input.len().saturating_mul(8) / 5);
     let mut node = root;
     let mut depth = 0u32; // bits walked since the last emitted symbol
     let mut path_all_ones = true;
