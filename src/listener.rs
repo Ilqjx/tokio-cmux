@@ -3,7 +3,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use futures_core::Stream;
+use futures_core::stream::{FusedStream, Stream};
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
@@ -26,18 +26,22 @@ use crate::error::server_closed_err;
 /// [`accept`]: MuxListener::accept
 pub struct MuxListener<IO> {
     rx: mpsc::Receiver<MuxConn<IO>>,
-    cancel: CancellationToken,
+    // Single cancellation path shared by `accept` and `poll_next`. The token is
+    // level-triggered, so this owned future is safe to poll repeatedly after it
+    // has already resolved (see `WaitForCancellationFutureOwned::poll`).
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+    // Latched once `poll_next` has returned `None`, backing `FusedStream`.
+    terminated: bool,
 }
 
 impl<IO> MuxListener<IO> {
     // The real construction site is `CMux::route`.
     pub(crate) fn new(rx: mpsc::Receiver<MuxConn<IO>>, cancel: CancellationToken) -> Self {
-        let cancelled = Box::pin(cancel.clone().cancelled_owned());
+        let cancelled = Box::pin(cancel.cancelled_owned());
         MuxListener {
             rx,
-            cancel,
             cancelled,
+            terminated: false,
         }
     }
 
@@ -45,7 +49,7 @@ impl<IO> MuxListener<IO> {
     pub async fn accept(&mut self) -> io::Result<MuxConn<IO>> {
         tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => {
+            _ = self.cancelled.as_mut() => {
                 self.drain();
                 Err(server_closed_err())
             }
@@ -64,15 +68,28 @@ impl<IO> Stream for MuxListener<IO> {
     type Item = io::Result<MuxConn<IO>>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.terminated {
+            return Poll::Ready(None);
+        }
         if self.cancelled.as_mut().poll(cx).is_ready() {
             self.drain();
+            self.terminated = true;
             return Poll::Ready(None);
         }
         match self.rx.poll_recv(cx) {
             Poll::Ready(Some(conn)) => Poll::Ready(Some(Ok(conn))),
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) => {
+                self.terminated = true;
+                Poll::Ready(None)
+            }
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+impl<IO> FusedStream for MuxListener<IO> {
+    fn is_terminated(&self) -> bool {
+        self.terminated
     }
 }
 
@@ -194,6 +211,51 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let mut buf = [0u8; 1];
         assert_eq!(far.read(&mut buf).await.unwrap(), 0);
+    }
+
+    /// FusedStream contract: `is_terminated()` is false until the stream
+    /// yields None, then latches true and stays safe to re-poll.
+    #[tokio::test]
+    async fn fused_stream_terminates_after_none() {
+        use futures_core::stream::FusedStream;
+        use futures_core::Stream;
+        use std::pin::Pin;
+
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut l = MuxListener::new(rx, cancel.clone());
+        assert!(!l.is_terminated());
+
+        tx.send(dummy_conn()).await.unwrap();
+        let item = std::future::poll_fn(|cx| Pin::new(&mut l).poll_next(cx)).await;
+        assert!(matches!(item, Some(Ok(_))));
+        assert!(!l.is_terminated());
+
+        cancel.cancel();
+        let item = std::future::poll_fn(|cx| Pin::new(&mut l).poll_next(cx)).await;
+        assert!(item.is_none());
+        assert!(l.is_terminated());
+
+        // Re-poll after termination stays None and does not panic.
+        let again = std::future::poll_fn(|cx| Pin::new(&mut l).poll_next(cx)).await;
+        assert!(again.is_none());
+        assert!(l.is_terminated());
+    }
+
+    /// Senders dropped also latches termination for FusedStream.
+    #[tokio::test]
+    async fn fused_stream_terminates_on_senders_dropped() {
+        use futures_core::stream::FusedStream;
+        use futures_core::Stream;
+        use std::pin::Pin;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<crate::MuxConn<DuplexStream>>(1);
+        let mut l = MuxListener::new(rx, CancellationToken::new());
+        drop(tx);
+
+        let item = std::future::poll_fn(|cx| Pin::new(&mut l).poll_next(cx)).await;
+        assert!(item.is_none());
+        assert!(l.is_terminated());
     }
 
     /// A pending accept is woken by cancel (not left hanging forever). The

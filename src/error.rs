@@ -14,7 +14,11 @@ pub enum CmuxError {
         peer_addr: Option<SocketAddr>,
     },
     /// Reading from or writing to a connection failed during the sniffing
-    /// phase. Only that connection is affected.
+    /// phase. Only that connection is affected: with the default handler
+    /// `serve()` keeps running. Note this is delivered to
+    /// [`on_error`](crate::CMux::on_error) at the same level as `NotMatched`,
+    /// so a custom handler that returns `false` for `Sniff` terminates the
+    /// entire `serve()` over a single connection's I/O error.
     Sniff(io::Error),
 }
 
